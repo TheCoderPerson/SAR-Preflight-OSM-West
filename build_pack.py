@@ -1313,35 +1313,67 @@ def ingest_pbf_with_pyosmium(pbf_path: Path, builder: PackBuilder) -> None:
             builder.add_relation(rid, outer_coords, fb_coords, tags)
 
 
+def _parse_last_modified(lm_header: str | None) -> str | None:
+    if not lm_header:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(lm_header.strip())
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    except Exception:
+        return None
+
+
 def download_file(url: str, dst_path: Path, retries: int = 3) -> str | None:
-    """Download URL (following redirects) to dst_path. Returns Last-Modified as ISO UTC if present."""
+    """Download URL (following redirects, preferring IPv4 to avoid IPv6 blackholes).
+
+    Returns Last-Modified as ISO-8601 UTC if present.
+    """
     dst_path.parent.mkdir(parents=True, exist_ok=True)
+    ua = "SAR-Preflight-OSM-Packs/1.0 (+https://github.com/TheCoderPerson/SAR-Preflight)"
+    curl_bin = shutil.which("curl")
     last_err: Exception | None = None
+
     for attempt in range(1, retries + 1):
+        tmp = dst_path.with_suffix(dst_path.suffix + ".part")
+        hdr = dst_path.with_suffix(dst_path.suffix + ".hdr")
         try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "SAR-Preflight-OSM-Packs/1.0 (+https://github.com/TheCoderPerson/SAR-Preflight)"},
-            )
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                lm_header = resp.headers.get("Last-Modified")
+            if curl_bin:
+                cmd = [
+                    curl_bin,
+                    "-4",
+                    "-fSL",
+                    "--connect-timeout", "20",
+                    "--speed-limit", "1024",
+                    "--speed-time", "60",
+                    "-A", ua,
+                    "-D", str(hdr),
+                    "-o", str(tmp),
+                    url,
+                ]
+                subprocess.run(cmd, check=True)
                 lm_iso = None
-                if lm_header:
-                    try:
-                        parsed = email.utils.parsedate_to_datetime(lm_header)
-                        if parsed.tzinfo is None:
-                            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-                        lm_iso = parsed.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-                    except Exception:
-                        lm_iso = None
-                tmp = dst_path.with_suffix(dst_path.suffix + ".part")
+                if hdr.exists():
+                    for line in hdr.read_text(encoding="latin-1", errors="ignore").splitlines():
+                        if line.lower().startswith("last-modified:"):
+                            lm_iso = _parse_last_modified(line.split(":", 1)[1])
+                    hdr.unlink(missing_ok=True)
+                os.replace(tmp, dst_path)
+                return lm_iso
+
+            req = urllib.request.Request(url, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                lm_iso = _parse_last_modified(resp.headers.get("Last-Modified"))
                 with open(tmp, "wb") as fp:
                     shutil.copyfileobj(resp, fp, length=1024 * 1024)
                 os.replace(tmp, dst_path)
                 return lm_iso
         except Exception as exc:
             last_err = exc
-            print(f"  Download attempt {attempt}/{retries} failed: {exc}", file=sys.stderr)
+            tmp.unlink(missing_ok=True)
+            hdr.unlink(missing_ok=True)
+            print(f"  Download attempt {attempt}/{retries} failed: {exc}", file=sys.stderr, flush=True)
             if attempt < retries:
                 time.sleep(5 * attempt)
     raise RuntimeError(f"Failed to download {url}: {last_err}")
