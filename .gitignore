@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+site/
+work/
+existing_manifest.json
+*.osm.pbf
